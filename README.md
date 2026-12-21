@@ -1,26 +1,59 @@
-# Python Rate Limiter
+# Python 分布式限流器
 
-一个独立的 Python 后端练习项目，演示线程安全的本地令牌桶、Redis Lua 原子扣减、FastAPI 依赖接入和 Redis 故障降级。
+为 FastAPI 路由限制请求放行速率。单进程可使用线程安全的本地令牌桶，多个实例可通过 Redis 共享同一份额度。项目用两个真实 Uvicorn 进程复现 Redis 停止和恢复，比较暂停放行与本地降级的行为。
 
-## 安装并启动
+**Python 3.11+ · FastAPI · redis-py · Lua · pytest**
 
-需要 Python 3.11 或更高版本。以下命令在项目根目录运行，示例使用 PowerShell。
+## 使用场景与策略
+
+以订单接口为例，某个限流键允许短时间放行 10 个请求。桶有令牌时放行，令牌不足时返回 `429`。
+
+| 模式 | 额度范围 | Redis 不可用时 |
+| --- | --- | --- |
+| 本地桶 | 每个进程一桶 | 无 Redis 依赖 |
+| Redis + `deny` | 相同键的实例共享一桶 | 返回 `503`，暂停放行 |
+| Redis + `local` | 正常时共享一桶 | 每个进程使用自己的本地桶，放行总量可能增加 |
+
+## 架构
+
+```mermaid
+flowchart LR
+    Client["HTTP 客户端"] --> A["FastAPI 实例 A"]
+    Client --> B["FastAPI 实例 B"]
+    A --> D1["路由限流依赖"]
+    B --> D2["路由限流依赖"]
+    D1 & D2 --> R[("Redis · 单键共享令牌桶")]
+    D1 --> L1["进程 A 的本地桶"]
+    D2 --> L2["进程 B 的本地桶"]
+```
+
+- **本地桶**。单调时钟计算补充间隔，锁保护计算与扣减。
+- **共享桶**。Lua 脚本使用 Redis 服务端时间，将补充、扣减和写回合在一次单键原子操作中。多个实例对同一键使用同一容量和补充速率。
+- **故障处理**。默认 Redis 超时预算为 0.2 秒，涵盖连接池等待。连接失败、超时或 Redis 加载中时按配置暂停或降级。响应头 `X-RateLimit-Backend` 标明实际使用的后端。
+
+## 快速开始
+
+在 PowerShell 中执行。默认使用本地桶，容量 10，每秒补充 2 个令牌。
 
 ```powershell
+git clone https://github.com/cesuogaoshou/py-rate-limiter.git
+cd py-rate-limiter
 python -m venv .venv
 $python = ".\.venv\Scripts\python.exe"
 & $python -m pip install -e ".[dev]"
 & $python -m uvicorn py_rate_limiter.app:create_app --factory --host 127.0.0.1 --port 8080
 ```
 
-在另一个终端请求示例路由。`GET /healthz` 只探测 FastAPI 进程，Redis 停止时仍可返回 200，探活请求免限流。
+另开终端请求示例路由：
 
 ```powershell
 curl.exe -i http://127.0.0.1:8080/demo/orders
 1..20 | ForEach-Object { curl.exe -s -o NUL -w "%{http_code}`n" http://127.0.0.1:8080/demo/orders }
 ```
 
-## 独立 Python API
+`GET /healthz` 探测应用进程，免限流。`200` 表示放行，`429` 表示额度不足，`503` 表示 Redis 不可用且采用停发策略。
+
+也可以在同一个进程中直接调用：
 
 ```python
 from py_rate_limiter import BucketConfig, TokenBucket
@@ -29,11 +62,9 @@ bucket = TokenBucket(BucketConfig(capacity=10, refill_per_second=2.0))
 allowed = bucket.try_acquire(permits=3)
 ```
 
-`TokenBucket.try_acquire()` 是同步方法，可由同一进程中的多个线程共享。多个进程各有自己的桶。异步 Redis API 是 `RedisTokenBucket(client, key, config)` 和 `await bucket.try_acquire(permits=1)`，由调用方管理异步 Redis 客户端。
+### 切换到 Redis
 
-## 切换到 Redis
-
-启动一个可访问的 Redis 实例后设置以下参数，再用同一条 Uvicorn 命令启动。两实例共享额度时，用不同的 `--port`，并使用相同的 Redis URL、命名空间、容量和补充速率。
+启动 Redis 后，在启动 Uvicorn 的同一终端设置以下参数。验证两实例共享时，分别使用不同端口，Redis URL、命名空间和桶参数保持相同。
 
 ```powershell
 $env:RL_MODE = "redis"
@@ -45,32 +76,29 @@ $env:RL_REDIS_FAILURE = "local"
 $env:RL_REDIS_TIMEOUT = "0.2"
 ```
 
-默认模式为 `local`，容量 10，补充速率每秒 2 个令牌。Redis 模式默认故障策略为 `deny`，单次 Redis 操作的超时预算默认为 0.2 秒，涵盖连接池等待。配置 `local` 时，连接失败、超时或 Redis 正在加载会使用当前进程的本地桶。同键配置变更时更换命名空间，详见[架构与运行语义](docs/ARCHITECTURE.md)。
+将 `RL_REDIS_FAILURE` 改为 `deny` 可验证暂停放行。更改同一桶的配置时使用新的命名空间。异步 Python 调用、响应错误码和恢复语义见[架构文档](docs/ARCHITECTURE.md)。
 
-| HTTP 状态 | `detail.code` | `X-RateLimit-Backend` |
-| --- | --- | --- |
-| 200 放行 | — | `local`、`redis` 或 `local-fallback` |
-| 429 额度不足 | `rate_limited` | `local`、`redis` 或 `local-fallback` |
-| 503 Redis 不可用，策略为 `deny` | `redis_unavailable` | `unavailable` |
-| 500 同键配置冲突 | `bucket_config_conflict` | `redis` |
-| 500 Redis 鉴权或执行错误 | `redis_error` | `redis` |
+## 实测与复现
 
-## 测试与双实例复现
+历史验收使用两个 Uvicorn 进程和同一个真实 Redis。每个场景发起 80 个请求，并发 20，桶容量 10，补充速率为零。
+
+| 场景 | 放行 | 429 | 503 |
+| --- | ---: | ---: | ---: |
+| 单实例本地桶 | 10 | 70 | 0 |
+| 双实例共享 Redis | 10 | 70 | 0 |
+| Redis 停止，两实例降级 | 20 | 60 | 0 |
+| Redis 停止，停发策略 | 0 | 0 | 80 |
+| Redis 恢复，AOF 保留已耗尽的桶 | 0 | 80 | 0 |
+
+故障降级阶段每个进程各放行 10 条。在独立的单机环回延迟实验中，把连接池排队纳入操作预算后，降级场景 p95 从 2.126 秒降到 286 毫秒。开启真实 Redis 集成用例的回归共 23 项通过。实验配置与证据范围见[验收报告](docs/ACCEPTANCE.md)。
 
 ```powershell
 & $python -m pytest -q
-```
-
-默认只运行离线回归。有独立 Redis 时可以设置 `RL_TEST_REDIS_URL` 再跑 pytest。集成测试为每个用例创建唯一键，结束时只删除该键。
-
-双实例验证需要一个可直接运行的 `redis-server` 可执行文件。Linux 可使用本机安装的 Redis。Windows 本轮使用社区提供的 Redis 8.12.2 MSYS2 构建，下载和校验步骤见[本轮验收报告](docs/ACCEPTANCE.md)。脚本自己在环回地址启动 Redis 和 Uvicorn，使用临时数据目录和动态端口，无需提前启动服务。
-
-```powershell
 $redis = "D:\path\to\redis-server.exe"
 & $python scripts/verify.py --redis-server $redis --mode check --output results/check.json
 & $python scripts/verify.py --redis-server $redis --mode measure --requests 200 --concurrency 20 --rounds 5 --output results/measure.json
 ```
 
-`check` 会运行真实 Redis 集成测试并断言各场景的放行数、拒绝数、响应标记和降级分配。`measure` 采集独立的小规模延迟样本。两个模式都会对同一个 Redis 实例真实执行停止和重启。
+默认 pytest 跳过真实 Redis 测试，可设置 `RL_TEST_REDIS_URL` 启用。验证脚本需要可执行的 `redis-server`，自行在环回地址启动临时 Redis 和 Uvicorn，并对临时实例执行停启。Windows 的 Redis 获取方式见[验收报告](docs/ACCEPTANCE.md)。
 
-项目范围见[首版需求](docs/REQUIREMENTS.md)，移植依据与故障语义见[架构](docs/ARCHITECTURE.md)，命令、环境和实测结果见[验收报告](docs/ACCEPTANCE.md)。
+[需求与范围](docs/REQUIREMENTS.md) · [架构与运行语义](docs/ARCHITECTURE.md) · [完整验收报告](docs/ACCEPTANCE.md)
